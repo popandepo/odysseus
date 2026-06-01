@@ -317,6 +317,16 @@ class EmailAccount(TimestampMixin, Base):
     smtp_password  = Column(String, default="")
 
     from_address   = Column(String, default="")
+    # Auth mode: "password" (legacy) or "oauth_outlook".
+    auth_method    = Column(String, default="password")
+    oauth_provider = Column(String, default="")
+    oauth_tenant   = Column(String, default="")
+    oauth_client_id = Column(String, default="")
+    oauth_client_secret = Column(String, default="")
+    oauth_scope = Column(String, default="")
+    oauth_refresh_token = Column(String, default="")
+    oauth_access_token = Column(String, default="")
+    oauth_access_expires_at = Column(DateTime, nullable=True)
 
     __table_args__ = (
         Index('ix_email_accounts_owner_default', 'owner', 'is_default'),
@@ -1540,6 +1550,7 @@ def init_db():
     _migrate_seed_email_account()
     _migrate_add_calendar_metadata()
     _migrate_add_calendar_is_utc()
+    _migrate_add_email_oauth_columns()
     _migrate_encrypt_email_passwords()
     _migrate_encrypt_signatures()
     _migrate_encrypt_endpoint_keys()
@@ -1569,6 +1580,43 @@ def _migrate_add_email_smtp_security():
         conn.close()
     except Exception as e:
         logging.getLogger(__name__).warning(f"smtp_security migration skipped: {e}")
+
+
+def _migrate_add_email_oauth_columns():
+    """Add OAuth columns used by Outlook/Microsoft email auth."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(email_accounts)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if not columns:
+            conn.close()
+            return
+        if "auth_method" not in columns:
+            conn.execute("ALTER TABLE email_accounts ADD COLUMN auth_method TEXT DEFAULT 'password'")
+        if "oauth_provider" not in columns:
+            conn.execute("ALTER TABLE email_accounts ADD COLUMN oauth_provider TEXT DEFAULT ''")
+        if "oauth_tenant" not in columns:
+            conn.execute("ALTER TABLE email_accounts ADD COLUMN oauth_tenant TEXT DEFAULT ''")
+        if "oauth_client_id" not in columns:
+            conn.execute("ALTER TABLE email_accounts ADD COLUMN oauth_client_id TEXT DEFAULT ''")
+        if "oauth_client_secret" not in columns:
+            conn.execute("ALTER TABLE email_accounts ADD COLUMN oauth_client_secret TEXT DEFAULT ''")
+        if "oauth_scope" not in columns:
+            conn.execute("ALTER TABLE email_accounts ADD COLUMN oauth_scope TEXT DEFAULT ''")
+        if "oauth_refresh_token" not in columns:
+            conn.execute("ALTER TABLE email_accounts ADD COLUMN oauth_refresh_token TEXT DEFAULT ''")
+        if "oauth_access_token" not in columns:
+            conn.execute("ALTER TABLE email_accounts ADD COLUMN oauth_access_token TEXT DEFAULT ''")
+        if "oauth_access_expires_at" not in columns:
+            conn.execute("ALTER TABLE email_accounts ADD COLUMN oauth_access_expires_at DATETIME")
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"email oauth columns migration failed: {e}")
 
 
 def _migrate_encrypt_endpoint_keys():
@@ -1639,16 +1687,23 @@ def _migrate_encrypt_email_passwords():
     try:
         with engine.connect() as conn:
             rows = conn.execute(text(
-                "SELECT id, imap_password, smtp_password FROM email_accounts"
+                "SELECT id, imap_password, smtp_password, oauth_client_secret, "
+                "oauth_refresh_token, oauth_access_token FROM email_accounts"
             )).fetchall()
             migrated = 0
             for row in rows:
-                rid, imap_pw, smtp_pw = row
+                rid, imap_pw, smtp_pw, oauth_client_secret, oauth_refresh, oauth_access = row
                 updates = {}
                 if imap_pw and not is_encrypted(imap_pw):
                     updates["imap_password"] = encrypt(imap_pw)
                 if smtp_pw and not is_encrypted(smtp_pw):
                     updates["smtp_password"] = encrypt(smtp_pw)
+                if oauth_client_secret and not is_encrypted(oauth_client_secret):
+                    updates["oauth_client_secret"] = encrypt(oauth_client_secret)
+                if oauth_refresh and not is_encrypted(oauth_refresh):
+                    updates["oauth_refresh_token"] = encrypt(oauth_refresh)
+                if oauth_access and not is_encrypted(oauth_access):
+                    updates["oauth_access_token"] = encrypt(oauth_access)
                 if updates:
                     sets = ", ".join(f"{k} = :{k}" for k in updates)
                     params = {**updates, "id": rid}

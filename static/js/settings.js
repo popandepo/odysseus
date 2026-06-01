@@ -2544,12 +2544,15 @@ async function initEmailAccountsSettings() {
 
   function renderRow(a) {
     const imap = a.imap_host ? `${a.imap_host}:${a.imap_port}` : '<no IMAP>';
+    const oauthBadge = a.auth_method === 'oauth_outlook'
+      ? `<span style="font-size:9px;text-transform:uppercase;letter-spacing:0.5px;padding:1px 6px;border-radius:3px;background:color-mix(in srgb, var(--accent,#50fa7b) 16%, transparent);color:var(--accent,#50fa7b)">${a.has_oauth_refresh_token ? 'OAuth' : 'OAuth (pending)'}</span>`
+      : '';
     const badge = a.is_default
       ? '<span style="font-size:9px;text-transform:uppercase;letter-spacing:0.5px;padding:1px 6px;border-radius:3px;background:color-mix(in srgb, var(--accent,#50fa7b) 15%, transparent);color:var(--accent,#50fa7b)">Default</span>'
       : (a.enabled ? '' : '<span style="font-size:9px;text-transform:uppercase;letter-spacing:0.5px;padding:1px 6px;border-radius:3px;opacity:0.4">Disabled</span>');
     return `<div class="email-account-row" data-acc-id="${esc(a.id)}" style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:6px">
       <div style="flex:1;min-width:0">
-        <div style="font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px">${esc(a.name)} ${badge}</div>
+        <div style="font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px">${esc(a.name)} ${badge} ${oauthBadge}</div>
         <div style="font-size:11px;opacity:0.6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.imap_user || a.from_address || '')} — ${esc(imap)}</div>
       </div>
       ${a.is_default ? '' : `<button class="admin-btn-sm email-acc-default-btn" style="font-size:10px">Make Default</button>`}
@@ -2623,6 +2626,8 @@ async function initEmailAccountsSettings() {
         <div class="settings-row"><label class="settings-label">Host${_hint('Your IMAP server, e.g. imap.gmail.com, imap.migadu.com, a LAN host, or a Tailscale IP for Dovecot.')}</label><input id="eaf-imap-host" class="settings-input" value="${esc(a.imap_host || '')}"></div>
         <div class="settings-row"><label class="settings-label">Port${_hint('993 for IMAPS (most providers), 143 for plain or STARTTLS. Local servers often use a custom port like 31143.')}</label><input id="eaf-imap-port" class="settings-input" type="number" value="${esc(a.imap_port || 993)}" style="max-width:100px"></div>
         <div class="settings-row"><label class="settings-label">Username${_hint('Usually your full email address.')}</label><input id="eaf-imap-user" class="settings-input" value="${esc(a.imap_user || '')}"></div>
+        <div class="settings-row"><label class="settings-label">Auth${_hint('Password uses IMAP/SMTP passwords. Outlook OAuth opens Microsoft sign-in and stores refresh tokens for XOAUTH2.')}</label><select id="eaf-auth-mode" class="settings-select"><option value="password">Password</option><option value="oauth_outlook">Outlook OAuth</option></select></div>
+        <div class="settings-row eaf-oauth-row" style="display:none"><label class="settings-label">Outlook OAuth</label><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="admin-btn-sm" id="eaf-oauth-connect" type="button" ${isEdit ? '' : 'disabled'}>${isEdit ? 'Sign in with Microsoft' : 'Save first to connect'}</button><span id="eaf-oauth-status" style="font-size:11px;opacity:0.75"></span></div></div>
         <div class="settings-row"><label class="settings-label">Password${_hint('Your IMAP login password. Use an app-specific password if your provider requires 2FA (Gmail, iCloud, etc.).')}</label><input id="eaf-imap-pass" class="settings-input" type="password" placeholder="${isEdit && a.has_imap_password ? '(unchanged)' : ''}"></div>
         <div class="settings-row"><label class="settings-label">STARTTLS${_hint('Turn ON for port 143/587 to upgrade plain to TLS. Turn OFF for port 993 (IMAPS — already encrypted) or a local server with no TLS configured.')}</label><label class="admin-switch"><input type="checkbox" id="eaf-imap-starttls" ${a.imap_starttls !== false ? 'checked' : ''}><span class="admin-slider"></span></label></div>
         <div style="font-size:11px;font-weight:600;opacity:0.6;margin:8px 0 2px">SMTP (Sending) <span style="font-weight:normal;opacity:0.7">— optional, leave blank for read-only</span></div>
@@ -2670,7 +2675,59 @@ async function initEmailAccountsSettings() {
     el('eaf-smtp-same').addEventListener('change', _syncSmtpSame);
     _syncSmtpSame();
 
-    el('eaf-cancel').addEventListener('click', () => { formEl.style.display = 'none'; });
+    const _syncAuthMode = () => {
+      const mode = el('eaf-auth-mode').value;
+      formEl.querySelectorAll('.eaf-oauth-row').forEach(r => { r.style.display = mode === 'oauth_outlook' ? '' : 'none'; });
+      const passRows = [el('eaf-imap-pass')?.closest('.settings-row'), el('eaf-smtp-pass')?.closest('.settings-row')].filter(Boolean);
+      passRows.forEach(r => { r.style.display = mode === 'oauth_outlook' ? 'none' : ''; });
+    };
+    el('eaf-auth-mode').value = (a.auth_method || 'password');
+    el('eaf-auth-mode').addEventListener('change', _syncAuthMode);
+    _syncAuthMode();
+
+    const oauthStatus = el('eaf-oauth-status');
+    if (oauthStatus) {
+      oauthStatus.textContent = a.has_oauth_refresh_token ? 'Connected' : 'Not connected';
+      oauthStatus.style.color = a.has_oauth_refresh_token ? 'var(--green,#50fa7b)' : '';
+    }
+
+    el('eaf-oauth-connect')?.addEventListener('click', async () => {
+      if (!isEdit) return;
+      try {
+        const r = await fetch(`/api/email/accounts/${a.id}/oauth/outlook/start`, {
+          method: 'POST', credentials: 'same-origin',
+        });
+        const d = await r.json();
+        if (!d.ok || !d.auth_url) throw new Error(d.error || 'OAuth start failed');
+        const w = window.open(d.auth_url, 'odysseus-outlook-oauth', 'width=620,height=760');
+        if (!w) throw new Error('Popup blocked by browser');
+      } catch (e) {
+        if (oauthStatus) {
+          oauthStatus.textContent = 'Error: ' + e.message;
+          oauthStatus.style.color = 'var(--red)';
+        }
+      }
+    });
+
+    const oauthMsgHandler = async (ev) => {
+      if (!ev?.data || ev.data.type !== 'odysseus-email-oauth') return;
+      if (!isEdit) return;
+      try {
+        const accs = await fetchAccounts();
+        const current = accs.find(x => x.id === a.id);
+        if (oauthStatus) {
+          const ok = !!current?.has_oauth_refresh_token;
+          oauthStatus.textContent = ok ? 'Connected' : 'Not connected';
+          oauthStatus.style.color = ok ? 'var(--green,#50fa7b)' : '';
+        }
+      } catch (_) {}
+    };
+    window.addEventListener('message', oauthMsgHandler);
+
+    el('eaf-cancel').addEventListener('click', () => {
+      window.removeEventListener('message', oauthMsgHandler);
+      formEl.style.display = 'none';
+    });
     el('eaf-save').addEventListener('click', async () => {
       const body = {
         name: el('eaf-name').value.trim(),
@@ -2683,6 +2740,7 @@ async function initEmailAccountsSettings() {
         smtp_port: parseInt(el('eaf-smtp-port').value) || 465,
         smtp_security: el('eaf-smtp-security').value,
         smtp_user: el('eaf-smtp-user').value.trim(),
+        auth_method: el('eaf-auth-mode').value,
       };
       if (el('eaf-imap-pass').value) body.imap_password = el('eaf-imap-pass').value;
       if (el('eaf-smtp-pass').value) body.smtp_password = el('eaf-smtp-pass').value;
@@ -2719,6 +2777,8 @@ async function initEmailAccountsSettings() {
       } catch (e) {
         el('eaf-msg').textContent = 'Error: ' + e.message;
         el('eaf-msg').style.color = 'var(--red)';
+      } finally {
+        window.removeEventListener('message', oauthMsgHandler);
       }
     });
   }
@@ -3717,6 +3777,8 @@ async function initUnifiedIntegrations() {
           <div class="settings-row"><label class="settings-label">Host${_hint('Your IMAP server, e.g. imap.gmail.com, imap.migadu.com, a LAN host, or a Tailscale IP for Dovecot.')}</label><input id="uf-imap-host" class="settings-input" placeholder="imap.example.com"></div>
           <div class="settings-row"><label class="settings-label">Port${_hint('993 for IMAPS (most providers), 143 for plain or STARTTLS. Local servers often use a custom port like 31143.')}</label><input id="uf-imap-port" class="settings-input" type="number" placeholder="993" style="max-width:100px"></div>
           <div class="settings-row"><label class="settings-label">Username${_hint('Yes — your full email address goes here too (e.g. you@gmail.com). Same as the Email field above for almost every provider.')}</label><input id="uf-imap-user" class="settings-input" placeholder="you@example.com"></div>
+          <div class="settings-row"><label class="settings-label">Auth${_hint('Password uses IMAP/SMTP passwords. Outlook OAuth opens Microsoft sign-in and stores refresh tokens for XOAUTH2.')}</label><select id="uf-email-auth-mode" class="settings-select"><option value="password">Password</option><option value="oauth_outlook">Outlook OAuth</option></select></div>
+          <div class="settings-row uf-oauth-row" style="display:none"><label class="settings-label">Outlook OAuth</label><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="admin-btn-sm" id="uf-email-oauth-connect" type="button" ${isEdit ? '' : 'disabled'}>${isEdit ? 'Sign in with Microsoft' : 'Save first to connect'}</button><span id="uf-email-oauth-status" style="font-size:11px;opacity:0.75"></span></div></div>
           <div class="settings-row"><label class="settings-label">Password${_hint('For Gmail, iCloud, and Yahoo: paste your App Password (NOT your normal account password — those are blocked for IMAP). For Migadu, Fastmail, Outlook, etc.: your regular mailbox password works.')}</label><input id="uf-imap-pass" class="settings-input" type="password" placeholder="${placeholderPass}"></div>
           <div class="settings-row"><label class="settings-label">STARTTLS${_hint('Turn ON for port 143/587 to upgrade plain to TLS. Turn OFF for port 993 (IMAPS — already encrypted) or a local server with no TLS configured.')}</label><label class="admin-switch" style="margin-left:0"><input type="checkbox" id="uf-imap-starttls" checked><span class="admin-slider"></span></label></div>
           <div style="font-size:11px;font-weight:600;opacity:0.6;margin:8px 0 2px">SMTP (Sending) <span style="font-weight:normal;opacity:0.7">— optional, leave blank for read-only</span></div>
@@ -3866,6 +3928,13 @@ async function initUnifiedIntegrations() {
     };
     el('uf-smtp-same').addEventListener('change', _syncSmtpSame);
     _syncSmtpSame();
+
+    const _syncAuthMode = () => {
+      const mode = el('uf-email-auth-mode').value;
+      formEl.querySelectorAll('.uf-oauth-row').forEach(r => { r.style.display = mode === 'oauth_outlook' ? '' : 'none'; });
+      const passRows = [el('uf-imap-pass')?.closest('.settings-row'), el('uf-smtp-pass')?.closest('.settings-row')].filter(Boolean);
+      passRows.forEach(r => { r.style.display = mode === 'oauth_outlook' ? 'none' : ''; });
+    };
     if (existing) {
       el('uf-email-name').value = existing.name || '';
       el('uf-email-from').value = existing.from_address || '';
@@ -3878,6 +3947,7 @@ async function initUnifiedIntegrations() {
       el('uf-smtp-security').value = _smtpSecurity(existing);
       el('uf-smtp-user').value = existing.smtp_user || '';
       el('uf-email-default').checked = !!existing.is_default;
+      el('uf-email-auth-mode').value = existing.auth_method || 'password';
       // If the saved SMTP user matches the IMAP user, keep the "Same as
       // IMAP" toggle ON (and stay hidden). Otherwise turn it off so the
       // separate SMTP credentials are visible for editing.
@@ -3888,8 +3958,54 @@ async function initUnifiedIntegrations() {
       el('uf-imap-port').value = 993;
       el('uf-smtp-port').value = 465;
       el('uf-smtp-security').value = 'ssl';
+      el('uf-email-auth-mode').value = 'password';
     }
-    el('uf-email-cancel').addEventListener('click', () => { formEl.style.display = 'none'; });
+    el('uf-email-auth-mode').addEventListener('change', _syncAuthMode);
+    _syncAuthMode();
+
+    const oauthStatus = el('uf-email-oauth-status');
+    if (oauthStatus) {
+      oauthStatus.textContent = existing?.has_oauth_refresh_token ? 'Connected' : 'Not connected';
+      oauthStatus.style.color = existing?.has_oauth_refresh_token ? 'var(--green,#50fa7b)' : '';
+    }
+
+    el('uf-email-oauth-connect')?.addEventListener('click', async () => {
+      if (!isEdit) return;
+      try {
+        const r = await fetch(`/api/email/accounts/${editId}/oauth/outlook/start`, {
+          method: 'POST', credentials: 'same-origin',
+        });
+        const d = await r.json();
+        if (!d.ok || !d.auth_url) throw new Error(d.error || 'OAuth start failed');
+        const w = window.open(d.auth_url, 'odysseus-outlook-oauth', 'width=620,height=760');
+        if (!w) throw new Error('Popup blocked by browser');
+      } catch (e) {
+        if (oauthStatus) {
+          oauthStatus.textContent = 'Error: ' + e.message;
+          oauthStatus.style.color = 'var(--red)';
+        }
+      }
+    });
+
+    const oauthMsgHandler = async (ev) => {
+      if (!ev?.data || ev.data.type !== 'odysseus-email-oauth') return;
+      if (!isEdit) return;
+      try {
+        const r = await fetch('/api/email/accounts', { credentials: 'same-origin' });
+        const d = await r.json();
+        const current = (d.accounts || []).find(x => x.id === editId);
+        if (oauthStatus) {
+          const ok = !!current?.has_oauth_refresh_token;
+          oauthStatus.textContent = ok ? 'Connected' : 'Not connected';
+          oauthStatus.style.color = ok ? 'var(--green,#50fa7b)' : '';
+        }
+      } catch (_) {}
+    };
+    window.addEventListener('message', oauthMsgHandler);
+    el('uf-email-cancel').addEventListener('click', () => {
+      window.removeEventListener('message', oauthMsgHandler);
+      formEl.style.display = 'none';
+    });
 
     // Reset the Test button to neutral when the user edits any field
     // after a test — stale green/red would imply the new values were
@@ -3926,6 +4042,7 @@ async function initUnifiedIntegrations() {
         smtp_security: el('uf-smtp-security').value,
         smtp_user: el('uf-smtp-user').value.trim(),
         is_default: el('uf-email-default').checked,
+        auth_method: el('uf-email-auth-mode').value,
       };
       if (el('uf-imap-pass').value) body.imap_password = el('uf-imap-pass').value;
       if (el('uf-smtp-pass').value) body.smtp_password = el('uf-smtp-pass').value;
@@ -4047,6 +4164,7 @@ async function initUnifiedIntegrations() {
         saveBtn.disabled = false;
         saveIcoEl.innerHTML = prevIco;
         saveLblEl.textContent = prevLbl;
+        window.removeEventListener('message', oauthMsgHandler);
       }
     });
   }

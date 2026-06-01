@@ -13,6 +13,7 @@ and `email_pollers.py` (the background loops):
 """
 
 import os
+import base64
 import imaplib
 import smtplib
 import email as email_mod
@@ -22,6 +23,7 @@ import json
 import re
 import html
 import logging
+from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
 from email import encoders
@@ -29,6 +31,7 @@ import mimetypes
 from pathlib import Path
 
 from fastapi import Query, HTTPException, Request
+import httpx
 from pydantic import BaseModel
 from typing import Optional, List
 
@@ -48,26 +51,159 @@ def _smtp_security_mode(cfg: dict) -> str:
     return "ssl"
 
 
+def _build_xoauth2_blob(user: str, access_token: str) -> bytes:
+    payload = f"user={user}\x01auth=Bearer {access_token}\x01\x01"
+    return payload.encode("utf-8")
+
+
+def _smtp_auth_xoauth2(smtp, user: str, access_token: str) -> None:
+    blob = _build_xoauth2_blob(user, access_token)
+    # Python 3.11+ exposes SMTP.auth; fall back to raw AUTH command if needed.
+    try:
+        smtp.auth("XOAUTH2", lambda _challenge=None: blob)
+        return
+    except Exception:
+        pass
+    encoded = base64.b64encode(blob).decode("ascii")
+    code, msg = smtp.docmd("AUTH", "XOAUTH2 " + encoded)
+    if int(code) >= 400:
+        raise RuntimeError(f"SMTP XOAUTH2 failed ({code}): {msg!r}")
+
+
+def _outlook_oauth_endpoints(tenant: str) -> tuple[str, str]:
+    t = (tenant or "common").strip() or "common"
+    base = f"https://login.microsoftonline.com/{t}/oauth2/v2.0"
+    return f"{base}/authorize", f"{base}/token"
+
+
+def _refresh_outlook_access_token(cfg: dict, force: bool = False) -> str:
+    """Return a usable Outlook access token, refreshing with refresh_token when
+    needed. Updates persisted token fields for saved accounts."""
+    auth_method = (cfg.get("auth_method") or "password").strip().lower()
+    if auth_method != "oauth_outlook":
+        return ""
+
+    now = datetime.utcnow()
+    access_token = cfg.get("oauth_access_token") or ""
+    expires_at = cfg.get("oauth_access_expires_at")
+    if isinstance(expires_at, str):
+        try:
+            expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            expires_at = None
+    if access_token and not force:
+        if isinstance(expires_at, datetime) and expires_at > (now + timedelta(seconds=60)):
+            return access_token
+        if not expires_at:
+            return access_token
+
+    refresh_token = cfg.get("oauth_refresh_token") or ""
+    if not refresh_token:
+        raise RuntimeError("Outlook OAuth is enabled but no refresh token is stored")
+
+    client_id = (cfg.get("oauth_client_id") or os.environ.get("OUTLOOK_OAUTH_CLIENT_ID") or "").strip()
+    client_secret = (cfg.get("oauth_client_secret") or os.environ.get("OUTLOOK_OAUTH_CLIENT_SECRET") or "").strip()
+    tenant = (cfg.get("oauth_tenant") or os.environ.get("OUTLOOK_OAUTH_TENANT") or "common").strip() or "common"
+    scope = (cfg.get("oauth_scope") or "").strip() or "https://outlook.office.com/.default"
+    if not client_id:
+        raise RuntimeError("OUTLOOK_OAUTH_CLIENT_ID is not configured")
+
+    _authorize_url, token_url = _outlook_oauth_endpoints(tenant)
+    token_data = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "scope": scope,
+    }
+    if client_secret:
+        token_data["client_secret"] = client_secret
+
+    with httpx.Client(timeout=20) as client:
+        resp = client.post(token_url, data=token_data)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Outlook token refresh failed: {resp.text[:220]}")
+    payload = resp.json()
+
+    new_access = payload.get("access_token") or ""
+    new_refresh = payload.get("refresh_token") or refresh_token
+    expires_in = int(payload.get("expires_in") or 3600)
+    new_exp = now + timedelta(seconds=max(60, expires_in - 60))
+    new_scope = payload.get("scope") or scope
+    if not new_access:
+        raise RuntimeError("Outlook token response did not include access_token")
+
+    cfg["oauth_access_token"] = new_access
+    cfg["oauth_refresh_token"] = new_refresh
+    cfg["oauth_access_expires_at"] = new_exp
+    cfg["oauth_scope"] = new_scope
+
+    account_id = cfg.get("account_id")
+    if account_id:
+        try:
+            from core.database import SessionLocal as _SL, EmailAccount as _EA
+            from src.secret_storage import encrypt as _enc
+            db = _SL()
+            try:
+                row = db.get(_EA, account_id)
+                if row:
+                    row.oauth_access_token = _enc(new_access)
+                    row.oauth_refresh_token = _enc(new_refresh)
+                    row.oauth_access_expires_at = new_exp
+                    row.oauth_scope = new_scope
+                    if client_secret:
+                        row.oauth_client_secret = _enc(client_secret)
+                    db.commit()
+            finally:
+                db.close()
+        except Exception as e:
+            logger.warning(f"Could not persist refreshed Outlook token for account {account_id}: {e}")
+
+    return new_access
+
+
+def _imap_login(conn, cfg: dict) -> None:
+    auth_method = (cfg.get("auth_method") or "password").strip().lower()
+    if auth_method == "oauth_outlook":
+        user = cfg.get("imap_user") or cfg.get("from_address") or ""
+        if not user:
+            raise RuntimeError("IMAP username is required for OAuth login")
+        access_token = _refresh_outlook_access_token(cfg)
+        blob = _build_xoauth2_blob(user, access_token)
+        conn.authenticate("XOAUTH2", lambda _challenge=None: blob)
+        return
+    conn.login(cfg["imap_user"], cfg["imap_password"])
+
+
+def _smtp_authenticate(smtp, cfg: dict) -> None:
+    auth_method = (cfg.get("auth_method") or "password").strip().lower()
+    user = cfg.get("smtp_user") or cfg.get("imap_user") or cfg.get("from_address") or ""
+    if auth_method == "oauth_outlook":
+        if not user:
+            raise RuntimeError("SMTP username is required for OAuth login")
+        access_token = _refresh_outlook_access_token(cfg)
+        _smtp_auth_xoauth2(smtp, user, access_token)
+        return
+    password = cfg.get("smtp_password") or ""
+    if user and password:
+        smtp.login(user, password)
+
+
 def _send_smtp_message(cfg: dict, from_addr: str, recipients: list[str], message: str | bytes, timeout: int = 30) -> None:
     """Send through SMTP using the configured transport security mode."""
     host = cfg["smtp_host"]
     port = int(cfg.get("smtp_port") or 465)
-    user = cfg.get("smtp_user") or ""
-    password = cfg.get("smtp_password") or ""
     security = _smtp_security_mode(cfg)
 
     if security == "ssl":
         with smtplib.SMTP_SSL(host, port, timeout=timeout) as smtp:
-            if user and password:
-                smtp.login(user, password)
+            _smtp_authenticate(smtp, cfg)
             smtp.sendmail(from_addr, recipients, message)
         return
 
     with smtplib.SMTP(host, port, timeout=timeout) as smtp:
         if security == "starttls":
             smtp.starttls()
-        if user and password:
-            smtp.login(user, password)
+        _smtp_authenticate(smtp, cfg)
         smtp.sendmail(from_addr, recipients, message)
 
 
@@ -547,6 +683,15 @@ def _get_email_config(account_id: str | None = None, owner: str = "") -> dict:
                     "imap_password": _decrypt(row.imap_password or ""),
                     "imap_starttls": bool(row.imap_starttls),
                     "from_address": row.from_address or row.imap_user or "",
+                    "auth_method": (row.auth_method or "password").strip().lower(),
+                    "oauth_provider": row.oauth_provider or "",
+                    "oauth_tenant": row.oauth_tenant or "",
+                    "oauth_client_id": row.oauth_client_id or "",
+                    "oauth_client_secret": _decrypt(row.oauth_client_secret or ""),
+                    "oauth_scope": row.oauth_scope or "",
+                    "oauth_refresh_token": _decrypt(row.oauth_refresh_token or ""),
+                    "oauth_access_token": _decrypt(row.oauth_access_token or ""),
+                    "oauth_access_expires_at": row.oauth_access_expires_at,
                 }
                 if not (cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_password"]):
                     logger.warning(f"SMTP not configured for account {row.name!r}")
@@ -577,6 +722,15 @@ def _get_email_config(account_id: str | None = None, owner: str = "") -> dict:
         "imap_password": settings.get("imap_password", os.environ.get("IMAP_PASSWORD", "")),
         "imap_starttls": settings.get("imap_starttls", True),
         "from_address": settings.get("email_from", os.environ.get("EMAIL_FROM", "")),
+        "auth_method": "password",
+        "oauth_provider": "",
+        "oauth_tenant": "",
+        "oauth_client_id": "",
+        "oauth_client_secret": "",
+        "oauth_scope": "",
+        "oauth_refresh_token": "",
+        "oauth_access_token": "",
+        "oauth_access_expires_at": None,
     }
     if not (cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_password"]):
         logger.warning("SMTP not configured — add an Email Account in Settings or set env vars")
@@ -633,7 +787,7 @@ def _imap_connect(account_id: str | None = None, owner: str = ""):
         conn.sock.settimeout(_IMAP_TIMEOUT_SECONDS)
     except Exception:
         pass
-    conn.login(cfg["imap_user"], cfg["imap_password"])
+    _imap_login(conn, cfg)
     return conn
 
 

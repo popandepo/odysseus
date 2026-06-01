@@ -25,14 +25,20 @@ import html
 from html.parser import HTMLParser as _HTMLParser
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+import os
+import secrets
+import time
+import urllib.parse
+
+import httpx
 
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
 from fastapi import APIRouter, Query, UploadFile, File, BackgroundTasks, HTTPException, Depends, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 
 from src.llm_core import llm_call_async
 
@@ -40,8 +46,10 @@ from routes.email_helpers import (
     _strip_think, _extract_reply, _apply_email_style_mechanics, require_owner, require_user, _assert_owns_account,
     _q, _attach_compose_uploads, _cleanup_compose_uploads,
     _load_settings, _save_settings, _get_email_config,
-    _send_smtp_message, _smtp_security_mode,
-    _imap_connect, _imap, _decode_header, _detect_sent_folder, _detect_drafts_folder,
+    _send_smtp_message,
+    _imap_connect, _imap, _imap_login, _smtp_authenticate,
+    _smtp_security_mode,
+    _decode_header, _detect_sent_folder, _detect_drafts_folder,
     _extract_attachment_text, _list_attachments_from_msg,
     _extract_attachment_to_disk, _extract_html, _extract_text,
     _fetch_sender_thread_context, _pre_retrieve_context,
@@ -433,6 +441,56 @@ def _sanitize_email_html(raw: str) -> str:
 def setup_email_routes():
     _start_poller()
     router = APIRouter(prefix="/api/email", tags=["email"])
+
+    _EMAIL_OAUTH_PENDING: dict[str, dict] = {}
+
+    def _outlook_oauth_runtime(request: Request) -> dict:
+        client_id = (os.environ.get("OUTLOOK_OAUTH_CLIENT_ID") or "").strip()
+        client_secret = (os.environ.get("OUTLOOK_OAUTH_CLIENT_SECRET") or "").strip()
+        tenant = (os.environ.get("OUTLOOK_OAUTH_TENANT") or "common").strip() or "common"
+        redirect_uri = (os.environ.get("OUTLOOK_OAUTH_REDIRECT_URI") or "").strip()
+        if not redirect_uri:
+            proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+            host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "localhost:7000").split(",")[0].strip()
+            redirect_uri = f"{proto}://{host}/api/email/oauth/outlook/callback"
+        scopes = [
+            "offline_access",
+            "openid",
+            "email",
+            "https://outlook.office.com/IMAP.AccessAsUser.All",
+            "https://outlook.office.com/SMTP.Send",
+        ]
+        base = f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0"
+        return {
+            "enabled": bool(client_id),
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "tenant": tenant,
+            "redirect_uri": redirect_uri,
+            "scope": " ".join(scopes),
+            "authorize_url": f"{base}/authorize",
+            "token_url": f"{base}/token",
+        }
+
+    def _oauth_result_page(title: str, body: str, ok: bool = False) -> HTMLResponse:
+        color = "#50fa7b" if ok else "#ff5555"
+        safe_title = html.escape(title)
+        safe_body = html.escape(body)
+        page = f"""
+        <html><body style=\"font-family:Inter,Segoe UI,Arial,sans-serif;padding:24px;max-width:620px;margin:auto;\">
+          <h2 style=\"margin:0 0 8px;color:{color};\">{safe_title}</h2>
+          <p style=\"line-height:1.5;opacity:0.9;\">{safe_body}</p>
+          <button onclick=\"window.close()\" style=\"margin-top:12px;padding:8px 12px;border-radius:6px;border:1px solid #555;background:#111;color:#eee;cursor:pointer;\">Close</button>
+          <script>
+            try {{
+              if (window.opener) {{
+                window.opener.postMessage({{ type: 'odysseus-email-oauth', ok: {str(ok).lower()} }}, '*');
+              }}
+            }} catch (_) {{}}
+          </script>
+        </body></html>
+        """
+        return HTMLResponse(page)
 
     # ── In-memory cache + prefetch + IMAP connection pool ──
     # Three layers stacked because every cold click was hitting Dovecot
@@ -2419,7 +2477,7 @@ def setup_email_routes():
         """Generate a quick AI summary of an email body."""
         try:
             from src.endpoint_resolver import resolve_endpoint
-            from src.llm_core import _uses_max_completion_tokens, _restricts_temperature
+            from src.llm_core import _uses_max_completion_tokens, _restricts_temperature, apply_ollama_payload_defaults
             import requests as _req
 
             body = data.get("body", "")
@@ -2476,6 +2534,7 @@ def setup_email_routes():
                 "temperature": 0.3,
                 "stream": False,
             }
+            payload = apply_ollama_payload_defaults(url, payload)
             # Reasoning models (o1/o3/o4/gpt-5) reject an explicit temperature.
             if _restricts_temperature(model):
                 payload.pop("temperature", None)
@@ -2910,8 +2969,11 @@ def setup_email_routes():
                     "smtp_security": _smtp_security_mode({"smtp_security": getattr(r, "smtp_security", ""), "smtp_port": r.smtp_port}),
                     "smtp_user": r.smtp_user or "",
                     "from_address": r.from_address or "",
+                    "auth_method": (r.auth_method or "password"),
+                    "oauth_provider": r.oauth_provider or "",
                     "has_imap_password": bool(r.imap_password),
                     "has_smtp_password": bool(r.smtp_password),
+                    "has_oauth_refresh_token": bool(r.oauth_refresh_token),
                 })
             return {"accounts": out}
         finally:
@@ -2926,6 +2988,9 @@ def setup_email_routes():
         name = (data.get("name") or "").strip()
         if not name:
             return {"ok": False, "error": "name required"}
+        auth_method = (data.get("auth_method") or "password").strip().lower()
+        if auth_method not in ("password", "oauth_outlook"):
+            auth_method = "password"
         db = SessionLocal()
         try:
             row = EmailAccount(
@@ -2944,6 +3009,8 @@ def setup_email_routes():
                 smtp_user=(data.get("smtp_user") or "").strip(),
                 smtp_password=_enc(data.get("smtp_password") or ""),
                 from_address=(data.get("from_address") or "").strip(),
+                auth_method=auth_method,
+                oauth_provider="outlook" if auth_method == "oauth_outlook" else "",
                 # SECURITY: stamp the creator so all subsequent reads / mutations
                 # can filter by user. Without this every new account leaks to
                 # every other user.
@@ -2989,6 +3056,12 @@ def setup_email_routes():
             for key in ("imap_starttls", "enabled"):
                 if key in data:
                     setattr(row, key, bool(data[key]))
+            if "auth_method" in data:
+                auth_method = (data.get("auth_method") or "password").strip().lower()
+                if auth_method in ("password", "oauth_outlook"):
+                    row.auth_method = auth_method
+                    if auth_method == "password":
+                        row.oauth_provider = ""
             # Passwords — only overwrite when a non-empty value is
             # provided. Stored encrypted; see src/secret_storage.py.
             from src.secret_storage import encrypt as _enc
@@ -3073,6 +3146,14 @@ def setup_email_routes():
                     "smtp_security": _smtp_security_mode({"smtp_security": getattr(row, "smtp_security", ""), "smtp_port": row.smtp_port}),
                     "smtp_user": row.smtp_user or "",
                     "smtp_password": _decrypt(row.smtp_password or ""),
+                    "auth_method": (row.auth_method or "password").strip().lower(),
+                    "oauth_tenant": row.oauth_tenant or "",
+                    "oauth_client_id": row.oauth_client_id or "",
+                    "oauth_client_secret": _decrypt(row.oauth_client_secret or ""),
+                    "oauth_scope": row.oauth_scope or "",
+                    "oauth_refresh_token": _decrypt(row.oauth_refresh_token or ""),
+                    "oauth_access_token": _decrypt(row.oauth_access_token or ""),
+                    "oauth_access_expires_at": row.oauth_access_expires_at.isoformat() if row.oauth_access_expires_at else None,
                 }
                 for key, value in body.items():
                     if key == "account_id":
@@ -3086,13 +3167,23 @@ def setup_email_routes():
         imap_result = {"ok": False}
         smtp_result = None
 
+        auth_method = (body.get("auth_method") or "password").strip().lower()
+        body["auth_method"] = auth_method
+
         imap_host = (body.get("imap_host") or "").strip()
         imap_port = int(body.get("imap_port") or 993)
         imap_user = (body.get("imap_user") or "").strip()
         imap_pass = body.get("imap_password") or ""
         imap_starttls = bool(body.get("imap_starttls"))
 
-        if not (imap_host and imap_user and imap_pass):
+        oauth_refresh = body.get("oauth_refresh_token") or ""
+        oauth_access = body.get("oauth_access_token") or ""
+        if auth_method == "oauth_outlook":
+            if not (imap_host and imap_user):
+                imap_result = {"ok": False, "error": "Need IMAP host and username"}
+            elif not (oauth_refresh or oauth_access):
+                imap_result = {"ok": False, "error": "Outlook OAuth is not connected yet"}
+        elif not (imap_host and imap_user and imap_pass):
             imap_result = {"ok": False, "error": "Need IMAP host, username, and password"}
         else:
             # Connection mode resolution:
@@ -3111,7 +3202,7 @@ def setup_email_routes():
                 else:
                     conn = imaplib.IMAP4(imap_host, imap_port, timeout=10)
                 try:
-                    conn.login(imap_user, imap_pass)
+                    _imap_login(conn, body)
                     imap_result = {"ok": True}
                 finally:
                     try: conn.logout()
@@ -3133,7 +3224,9 @@ def setup_email_routes():
                     if smtp_security == "starttls":
                         smtp.starttls()
                 try:
-                    smtp.login(smtp_user, smtp_pass)
+                    body["smtp_user"] = smtp_user
+                    body["smtp_password"] = smtp_pass
+                    _smtp_authenticate(smtp, body)
                     smtp_result = {"ok": True}
                 finally:
                     try: smtp.quit()
@@ -3167,5 +3260,136 @@ def setup_email_routes():
             return {"ok": True}
         finally:
             db.close()
+
+    @router.get("/oauth/outlook/config")
+    async def outlook_oauth_config(request: Request, owner: str = Depends(require_user)):
+        cfg = _outlook_oauth_runtime(request)
+        return {
+            "enabled": bool(cfg["enabled"]),
+            "tenant": cfg["tenant"],
+            "redirect_uri": cfg["redirect_uri"],
+        }
+
+    @router.post("/accounts/{account_id}/oauth/outlook/start")
+    async def start_outlook_oauth(account_id: str, request: Request, owner: str = Depends(require_user)):
+        _assert_owns_account(account_id, owner)
+        cfg = _outlook_oauth_runtime(request)
+        if not cfg["enabled"]:
+            return {"ok": False, "error": "OUTLOOK_OAUTH_CLIENT_ID is not configured"}
+        from core.database import SessionLocal, EmailAccount
+        db = SessionLocal()
+        try:
+            row = db.get(EmailAccount, account_id)
+            if not row:
+                return {"ok": False, "error": "Account not found"}
+            email_hint = (row.imap_user or row.from_address or "").strip()
+        finally:
+            db.close()
+
+        now = time.time()
+        for k, meta in list(_EMAIL_OAUTH_PENDING.items()):
+            if float(meta.get("expires_at", 0)) < now:
+                _EMAIL_OAUTH_PENDING.pop(k, None)
+
+        state = secrets.token_urlsafe(24)
+        _EMAIL_OAUTH_PENDING[state] = {
+            "account_id": account_id,
+            "owner": owner,
+            "expires_at": now + 900,
+        }
+        params = {
+            "client_id": cfg["client_id"],
+            "response_type": "code",
+            "redirect_uri": cfg["redirect_uri"],
+            "response_mode": "query",
+            "scope": cfg["scope"],
+            "state": state,
+            "prompt": "select_account",
+        }
+        if email_hint:
+            params["login_hint"] = email_hint
+        auth_url = cfg["authorize_url"] + "?" + urllib.parse.urlencode(params)
+        return {"ok": True, "auth_url": auth_url}
+
+    @router.get("/oauth/outlook/callback", name="email_outlook_oauth_callback")
+    async def outlook_oauth_callback(
+        request: Request,
+        state: str = Query(""),
+        code: str = Query(""),
+        error: str = Query(""),
+        error_description: str = Query(""),
+        owner: str = Depends(require_user),
+    ):
+        if error:
+            detail = error_description or error
+            return _oauth_result_page("Outlook authorization failed", detail)
+        if not state or not code:
+            return _oauth_result_page("Outlook authorization failed", "Missing state or authorization code")
+
+        pending = _EMAIL_OAUTH_PENDING.pop(state, None)
+        if not pending:
+            return _oauth_result_page("Outlook authorization failed", "Session expired or invalid state")
+        if float(pending.get("expires_at", 0)) < time.time():
+            return _oauth_result_page("Outlook authorization failed", "Session expired. Start OAuth again.")
+        if pending.get("owner") != owner:
+            return _oauth_result_page("Outlook authorization failed", "Session owner mismatch")
+
+        cfg = _outlook_oauth_runtime(request)
+        if not cfg["enabled"]:
+            return _oauth_result_page("Outlook authorization failed", "OUTLOOK_OAUTH_CLIENT_ID is not configured")
+
+        token_data = {
+            "client_id": cfg["client_id"],
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": cfg["redirect_uri"],
+            "scope": cfg["scope"],
+        }
+        if cfg["client_secret"]:
+            token_data["client_secret"] = cfg["client_secret"]
+
+        try:
+            async with httpx.AsyncClient(timeout=25) as client:
+                resp = await client.post(cfg["token_url"], data=token_data)
+        except Exception as e:
+            return _oauth_result_page("Outlook authorization failed", f"Token exchange error: {e}")
+        if resp.status_code != 200:
+            return _oauth_result_page("Outlook authorization failed", resp.text[:280])
+
+        payload = resp.json()
+        refresh_token = payload.get("refresh_token") or ""
+        access_token = payload.get("access_token") or ""
+        scope = payload.get("scope") or cfg["scope"]
+        expires_in = int(payload.get("expires_in") or 3600)
+        if not access_token:
+            return _oauth_result_page("Outlook authorization failed", "No access token returned")
+
+        from core.database import SessionLocal, EmailAccount
+        from src.secret_storage import encrypt as _enc, decrypt as _dec
+        db = SessionLocal()
+        try:
+            row = db.get(EmailAccount, pending["account_id"])
+            if not row:
+                return _oauth_result_page("Outlook authorization failed", "Email account not found")
+            existing_refresh = _dec(row.oauth_refresh_token or "")
+            chosen_refresh = refresh_token or existing_refresh
+            if not chosen_refresh:
+                return _oauth_result_page("Outlook authorization failed", "No refresh token returned; re-authorize and grant offline access")
+
+            row.auth_method = "oauth_outlook"
+            row.oauth_provider = "outlook"
+            row.oauth_tenant = cfg["tenant"]
+            row.oauth_client_id = cfg["client_id"]
+            if cfg["client_secret"]:
+                row.oauth_client_secret = _enc(cfg["client_secret"])
+            row.oauth_scope = scope
+            row.oauth_refresh_token = _enc(chosen_refresh)
+            row.oauth_access_token = _enc(access_token)
+            row.oauth_access_expires_at = datetime.utcnow() + timedelta(seconds=max(60, expires_in - 60))
+            db.commit()
+        finally:
+            db.close()
+
+        return _oauth_result_page("Outlook connected", "OAuth completed. You can close this window.", ok=True)
 
     return router
