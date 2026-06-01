@@ -190,7 +190,13 @@ def _detect_js_frameworks(soup: BeautifulSoup) -> bool:
     return False
 
 
-def _empty_result(url: str, error: str = "") -> dict:
+def _empty_result(
+    url: str,
+    error: str = "",
+    *,
+    status_code: int | None = None,
+    response_snippet: str = "",
+) -> dict:
     """Build a standard failure result dict."""
     return {
         "url": url,
@@ -205,7 +211,24 @@ def _empty_result(url: str, error: str = "") -> dict:
         "js_message": "",
         "success": False,
         "error": error,
+        "status_code": status_code,
+        "response_snippet": response_snippet,
     }
+
+
+def _http_response_preview(response: httpx.Response, max_chars: int = 280) -> str:
+    """Return a compact response-body preview for error context."""
+    try:
+        text = response.text or ""
+    except Exception:
+        text = ""
+    if not text:
+        try:
+            text = (response.content or b"").decode("utf-8", errors="ignore")
+        except Exception:
+            text = ""
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_chars]
 
 
 # ----------------------------------------------------------------------
@@ -248,6 +271,14 @@ def fetch_webpage_content(url: str, timeout: int = 5, retry_attempt: int = 0) ->
             raise RateLimitError(f"Rate limit hit for {url} (attempt {retry_attempt})")
 
         response.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        status = e.response.status_code if e.response is not None else None
+        preview = _http_response_preview(e.response) if e.response is not None else ""
+        detail = f"HTTPError {status if status is not None else 'unknown'}: {e}"
+        if preview:
+            detail += f" | Response preview: {preview}"
+        error_logger.error(f"HTTPError fetching {url} (attempt {retry_attempt}): {detail}")
+        return _empty_result(url, detail, status_code=status, response_snippet=preview)
     except httpx.RequestError as e:
         error_logger.error(f"NetworkError fetching {url} (attempt {retry_attempt}): {e}")
         return _empty_result(url, f"NetworkError: {e}")
