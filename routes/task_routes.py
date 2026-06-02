@@ -706,7 +706,11 @@ def setup_task_routes(task_scheduler) -> APIRouter:
                 raise HTTPException(403, "Access denied")
         finally:
             db.close()
-        started = await task_scheduler.run_task_now(task_id, force=force)
+        try:
+            started = await task_scheduler.run_task_now(task_id, force=force)
+        except Exception as e:
+            logger.exception("Failed to trigger task %s", task_id)
+            raise HTTPException(500, f"Failed to trigger task: {type(e).__name__}: {e}")
         if not started:
             raise HTTPException(409, "Task is already running")
         return {"ok": True, "message": "Task triggered" + (" in parallel" if force else "")}
