@@ -206,31 +206,14 @@ def load_integrations() -> List[Dict[str, Any]]:
 
 
 def save_integrations(integrations: List[Dict[str, Any]]) -> None:
-<<<<<<< HEAD
+    """Persist integrations list to disk with API keys encrypted at rest."""
     if not isinstance(integrations, list):
         raise ValueError("integrations must be a list")
     if any(not isinstance(item, dict) for item in integrations):
         raise ValueError("integrations list must contain objects")
-    """Persist integrations list to disk with API keys encrypted at rest."""
     _ensure_data_dir()
     atomic_write_json(DATA_FILE, _encrypt_integration_secrets(integrations), indent=2)
     safe_chmod(DATA_FILE, 0o600)
-=======
-    """Persist integrations list to disk."""
-    if not isinstance(integrations, list):
-        raise ValueError("integrations must be a list")
-    if any(not isinstance(item, dict) for item in integrations):
-        raise ValueError("integrations list must contain objects")
-    _ensure_data_dir()
-    try:
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(integrations, f, indent=2)
-    except OSError as exc:
-    if not isinstance(data, dict):
-        raise ValueError("Integration payload must be a JSON object")
-
-        raise RuntimeError(f"Failed to write integrations file: {exc}") from exc
->>>>>>> 61a2c07 (fix(integrations): validate payloads and harden persistence)
 
 
 def get_integration(integration_id: str) -> Optional[Dict[str, Any]]:
@@ -247,16 +230,6 @@ def add_integration(data: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Integration payload must be a JSON object")
 
     integration: Dict[str, Any] = {}
-    # Normalize expected string fields so malformed/null payloads don't
-    # break agent-side lookups like name.lower().
-    for key in ("id", "name", "base_url", "api_key", "auth_type", "auth_header", "auth_param", "description"):
-        val = integration.get(key)
-        if val is None:
-            integration[key] = ""
-        elif not isinstance(val, str):
-            integration[key] = str(val)
-
-
     preset_key = data.get("preset")
     if preset_key and preset_key in INTEGRATION_PRESETS:
         integration.update(INTEGRATION_PRESETS[preset_key])
@@ -264,17 +237,11 @@ def add_integration(data: Dict[str, Any]) -> Dict[str, Any]:
 
     integration.update(data)
     integration.setdefault("id", uuid.uuid4().hex[:12])
-    if not isinstance(data, dict):
-        raise ValueError("Integration payload must be a JSON object")
-
     integration.setdefault("enabled", True)
     integration.setdefault("auth_type", "none")
     integration.setdefault("auth_header", "")
     integration.setdefault("auth_param", "")
     integration.setdefault("description", "")
-            for key in ("name", "base_url", "api_key", "auth_type", "auth_header", "auth_param", "description"):
-                if key in item and item[key] is None:
-                    item[key] = ""
     integration.setdefault("api_key", "")
     integration.setdefault("name", "")
     integration.setdefault("base_url", "")

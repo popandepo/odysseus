@@ -446,6 +446,7 @@ def setup_auth_routes(auth_manager: AuthManager) -> APIRouter:
         """Create a new integration (admin only)."""
         user = _get_current_user(request)
         if not user or not auth_manager.is_admin(user):
+            raise HTTPException(403, "Admin only")
         try:
             body = await request.json()
         except json.JSONDecodeError:
@@ -459,36 +460,7 @@ def setup_auth_routes(auth_manager: AuthManager) -> APIRouter:
         except RuntimeError as exc:
             logger.error("Failed to create integration: %s", exc)
             raise HTTPException(500, "Failed to persist integration")
-        body = await request.json()
-        item = add_integration(body)
         return {"ok": True, "integration": mask_integration_secret(item)}
-=======
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            raise HTTPException(400, "Request body must be valid JSON")
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            raise HTTPException(400, "Request body must be valid JSON")
-        if not isinstance(body, dict):
-            raise HTTPException(400, "Request body must be a JSON object")
-        try:
-            item = update_integration(integration_id, body)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
-        except RuntimeError as exc:
-            logger.error("Failed to update integration %s: %s", integration_id, exc)
-            raise HTTPException(500, "Failed to persist integration")
-        try:
-            item = add_integration(body)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
-        except RuntimeError as exc:
-            logger.error("Failed to create integration: %s", exc)
-            raise HTTPException(500, "Failed to persist integration")
-        return {"ok": True, "integration": item}
->>>>>>> 61a2c07 (fix(integrations): validate payloads and harden persistence)
 
     @router.put("/integrations/{integration_id}")
     async def update_integration_route(integration_id: str, request: Request):
