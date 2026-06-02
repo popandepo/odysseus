@@ -132,11 +132,7 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
     import sqlite3 as _sql3
     import requests as _req
     from src.endpoint_resolver import resolve_endpoint
-    from src.llm_core import _uses_max_completion_tokens, _restricts_temperature, apply_ollama_payload_defaults
     from src.llm_core import _uses_max_completion_tokens, _restricts_temperature
-=======
-    from src.llm_core import _uses_max_completion_tokens, apply_ollama_payload_defaults
->>>>>>> ae2b0c8 (feat(llm): enforce stable Ollama payload defaults)
 
     settings = _load_settings()
     auto_sum = settings.get("email_auto_summarize", False)
@@ -355,18 +351,13 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
                             {"role": "system", "content": "You are an email summarizer. Format: 1-3 short bullet points (use '- '). Cover: main point, action items, deadlines. If the email has attachments (marked '--- ATTACHMENTS ---'), USE THEIR CONTENTS — pull out invoice totals, deadlines, key clauses, any concrete numbers/dates in PDFs/docs, and reflect them in the bullets. Be terse.\n\nOUTPUT FORMAT: Put ONLY the bullet points between these exact markers, each on its own line:\n<<<SUMMARY>>>\n- ...\n<<<END>>>\nAny reasoning or planning must come BEFORE <<<SUMMARY>>> (ideally inside <think>...</think>). Only the text between the markers is kept."},
                             {"role": "user", "content": f"From: {sender}\nSubject: {subject}\n\n{body_for_llm[:12000]}\n\n---\n\nSummarize the email. Output the bullets between <<<SUMMARY>>> and <<<END>>>."},
                         ],
-                    payload = apply_ollama_payload_defaults(url, payload)
                         tok_key: 16384,
                         "temperature": 0.3,
                         "stream": False,
                     }
-<<<<<<< HEAD
                     # Reasoning models (o1/o3/o4/gpt-5) reject an explicit temperature.
                     if _restricts_temperature(model):
                         payload.pop("temperature", None)
-=======
-                    payload = apply_ollama_payload_defaults(url, payload)
->>>>>>> ae2b0c8 (feat(llm): enforce stable Ollama payload defaults)
                     try:
                         # Use to_thread so this sync HTTP call doesn't freeze
                         # the entire event loop while the LLM thinks (240s).
@@ -810,7 +801,6 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
                         tok_key = "max_completion_tokens" if _uses_max_completion_tokens(model) else "max_tokens"
                         payload = {
                             "model": model,
-                        payload = apply_ollama_payload_defaults(url, payload)
                             "messages": [
                                 {"role": "system", "content": class_sys},
                                 {"role": "user", "content": f"From: {sender}\nSubject: {subject}\n\n{body[:4000]}"},
@@ -819,13 +809,9 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
                             "temperature": 0.1,
                             "stream": False,
                         }
-<<<<<<< HEAD
                         # Reasoning models (o1/o3/o4/gpt-5) reject an explicit temperature.
                         if _restricts_temperature(model):
                             payload.pop("temperature", None)
-=======
-                        payload = apply_ollama_payload_defaults(url, payload)
->>>>>>> ae2b0c8 (feat(llm): enforce stable Ollama payload defaults)
                         # to_thread keeps the event loop responsive during the LLM call
                         resp = await asyncio.to_thread(
                             _req.post, url, json=payload, headers=req_headers, timeout=120
