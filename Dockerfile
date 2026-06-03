@@ -3,6 +3,7 @@ FROM python:3.12-slim
 # System deps. tmux is required by Cookbook for background downloads/serves.
 # openssh-client is required for Cookbook remote server tests, setup, probes,
 # downloads, and serves from Docker installs.
+# openssh-server enables optional SSH shell/file access into the container.
 # git/cmake are required when Cookbook builds llama.cpp on first llama.cpp
 # launch inside Docker.
 # nodejs/npm provide npx for the optional built-in Browser MCP server.
@@ -17,6 +18,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     npm \
     tmux \
     openssh-client \
+    openssh-server \
+    less \
+    nano \
+    tree \
     gosu \
     && rm -rf /var/lib/apt/lists/*
 
@@ -30,7 +35,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # Create data directory (mount a volume here for persistence)
-RUN mkdir -p data logs services/cache/search
+RUN mkdir -p data logs services/cache/search /app/tmp-work /var/run/sshd
 
 # Entrypoint that drops to PUID/PGID (default 1000:1000) and repairs
 # ownership on the bind-mounted /app/data and /app/logs. Without this,
@@ -42,6 +47,7 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && chmod +x /usr/local/bin/entrypoint.sh
 
 EXPOSE 7000
+EXPOSE 2222
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "7000"]
