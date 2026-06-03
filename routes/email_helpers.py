@@ -762,7 +762,41 @@ def _list_email_accounts() -> list[dict]:
 
 # ── IMAP helpers ──
 
-_IMAP_TIMEOUT_SECONDS = 15
+def _coerce_imap_timeout_seconds(value) -> int:
+    try:
+        timeout = int(value)
+    except Exception:
+        timeout = 30
+    return max(5, min(300, timeout))
+
+
+_IMAP_TIMEOUT_SECONDS = _coerce_imap_timeout_seconds(
+    os.environ.get("EMAIL_IMAP_TIMEOUT_SECONDS")
+)
+
+
+def _open_imap_connection(
+    host: str,
+    port: int,
+    *,
+    starttls: bool,
+    timeout: int = _IMAP_TIMEOUT_SECONDS,
+):
+    port = int(port or 993)
+    if starttls:
+        conn = imaplib.IMAP4(host, port, timeout=timeout)
+        conn.starttls()
+    elif port == 993:
+        conn = imaplib.IMAP4_SSL(host, port, timeout=timeout)
+    else:
+        conn = imaplib.IMAP4(host, port, timeout=timeout)
+
+    try:
+        conn.sock.settimeout(timeout)
+    except Exception:
+        pass
+
+    return conn
 
 def _imap_connect(account_id: str | None = None, owner: str = ""):
     # SECURITY: passing `owner` scopes the fallback config lookup so a brand
