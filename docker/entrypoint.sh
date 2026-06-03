@@ -54,20 +54,26 @@ done
 
 # Optional SSH access into the running container for remote shell + file ops.
 if [ "$ODYSSEUS_ENABLE_SSH" = "1" ] || [ "$ODYSSEUS_ENABLE_SSH" = "true" ]; then
-    mkdir -p /var/run/sshd /etc/ssh/sshd_config.d
-    ssh-keygen -A >/dev/null 2>&1 || true
+    if ! command -v /usr/sbin/sshd >/dev/null 2>&1; then
+        echo "WARN: sshd binary not found; continuing without SSH."
+    else
+        mkdir -p /var/run/sshd /etc/ssh/sshd_config.d
+        ssh-keygen -A >/dev/null 2>&1 || true
 
-    touch /app/.ssh/authorized_keys
-    chmod 600 /app/.ssh/authorized_keys
-    chown -R "$PUID:$PGID" /app/.ssh /app/tmp-work
+        touch /app/.ssh/authorized_keys
+        chmod 600 /app/.ssh/authorized_keys
+        chown -R "$PUID:$PGID" /app/.ssh /app/tmp-work
 
-    pw_auth="no"
-    if [ -n "${ODYSSEUS_SSH_PASSWORD:-}" ]; then
-        echo "$APP_USER:${ODYSSEUS_SSH_PASSWORD}" | chpasswd
-        pw_auth="yes"
-    fi
+        pw_auth="no"
+        if [ -n "${ODYSSEUS_SSH_PASSWORD:-}" ]; then
+            if echo "$APP_USER:${ODYSSEUS_SSH_PASSWORD}" | chpasswd; then
+                pw_auth="yes"
+            else
+                echo "WARN: failed to set SSH password for ${APP_USER}; keeping key-only auth."
+            fi
+        fi
 
-    cat >/etc/ssh/sshd_config.d/odysseus.conf <<EOF
+        cat >/etc/ssh/sshd_config.d/odysseus.conf <<EOF
 Port ${ODYSSEUS_SSH_PORT}
 PermitRootLogin no
 PubkeyAuthentication yes
@@ -79,7 +85,10 @@ AllowUsers ${APP_USER}
 AuthorizedKeysFile .ssh/authorized_keys
 EOF
 
-    /usr/sbin/sshd
+        if ! /usr/sbin/sshd; then
+            echo "WARN: sshd failed to start; continuing without SSH."
+        fi
+    fi
 fi
 
 # Cookbook installs vllm/etc. via `pip install --user`, which pulls
