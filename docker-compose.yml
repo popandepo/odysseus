@@ -3,6 +3,7 @@ services:
     build: .
     ports:
       - "${APP_BIND:-127.0.0.1}:${APP_PORT:-7000}:7000"
+      - "${SSH_BIND:-127.0.0.1}:${SSH_PORT:-2222}:2222"
     volumes:
       - ./data:/app/data:z
       - ./logs:/app/logs:z
@@ -16,6 +17,8 @@ services:
       # land under /app/.local for the odysseus user. Persist them so a
       # container recreate does not silently remove installed serve engines.
       - ./data/local:/app/.local:z
+      # Scratch workspace for temporary clones / ad-hoc edits inside the container.
+      - ./data/tmp-work:/app/tmp-work:z
     extra_hosts:
       # Lets the container reach local services on the Docker host, including
       # Ollama at http://host.docker.internal:11434.
@@ -61,6 +64,10 @@ services:
       # Find yours with:  id -u  /  id -g
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
+      # Optional in-container SSH access for remote shell/filesystem workflows.
+      - ODYSSEUS_ENABLE_SSH=${ODYSSEUS_ENABLE_SSH:-true}
+      - ODYSSEUS_SSH_PORT=2222
+      - ODYSSEUS_SSH_PASSWORD=${ODYSSEUS_SSH_PASSWORD:-}
     depends_on:
       searxng:
         condition: service_healthy
@@ -99,12 +106,12 @@ services:
         fi
         exec /usr/local/searxng/entrypoint.sh
     ports:
-      - "127.0.0.1:8080:8080"
+      - "${SEARXNG_BIND:-127.0.0.1}:${SEARXNG_PORT:-8090}:8080"
     volumes:
       - searxng-data:/etc/searxng
       - ./config/searxng/settings.yml:/tmp/searxng-settings.yml.template:ro,z
     environment:
-      - SEARXNG_BASE_URL=http://localhost:8080/
+      - SEARXNG_BASE_URL=http://localhost:${SEARXNG_PORT:-8090}/
       - SEARXNG_SECRET=${SEARXNG_SECRET:-}
     # The official searxng image runs as the non-root `searxng` user, but its
     # entrypoint still needs to chown /etc/searxng on first boot, drop privs via
