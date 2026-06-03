@@ -13,6 +13,8 @@ set -e
 
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
+ODYSSEUS_ENABLE_SSH="${ODYSSEUS_ENABLE_SSH:-false}"
+ODYSSEUS_SSH_PORT="${ODYSSEUS_SSH_PORT:-2222}"
 
 # Reuse an existing matching group/user if the host's UID/GID already
 # corresponds to one in /etc/passwd (e.g. when the image is rebuilt
@@ -23,6 +25,10 @@ fi
 if ! getent passwd "$PUID" >/dev/null 2>&1; then
     useradd -u "$PUID" -g "$PGID" -M -s /bin/sh -d /app odysseus
 fi
+APP_USER="$(id -nu "$PUID")"
+
+mkdir -p /app/tmp-work /app/.ssh
+chmod 700 /app/.ssh
 
 # Repair ownership on every writable path the app touches at runtime.
 #
@@ -45,6 +51,36 @@ for dir in /app /app/data /app/logs; do
             | xargs -0 -r chown "$PUID:$PGID" 2>/dev/null || true
     fi
 done
+
+# Optional SSH access into the running container for remote shell + file ops.
+if [ "$ODYSSEUS_ENABLE_SSH" = "1" ] || [ "$ODYSSEUS_ENABLE_SSH" = "true" ]; then
+    mkdir -p /var/run/sshd /etc/ssh/sshd_config.d
+    ssh-keygen -A >/dev/null 2>&1 || true
+
+    touch /app/.ssh/authorized_keys
+    chmod 600 /app/.ssh/authorized_keys
+    chown -R "$PUID:$PGID" /app/.ssh /app/tmp-work
+
+    pw_auth="no"
+    if [ -n "${ODYSSEUS_SSH_PASSWORD:-}" ]; then
+        echo "$APP_USER:${ODYSSEUS_SSH_PASSWORD}" | chpasswd
+        pw_auth="yes"
+    fi
+
+    cat >/etc/ssh/sshd_config.d/odysseus.conf <<EOF
+Port ${ODYSSEUS_SSH_PORT}
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication ${pw_auth}
+ChallengeResponseAuthentication no
+UsePAM no
+X11Forwarding no
+AllowUsers ${APP_USER}
+AuthorizedKeysFile .ssh/authorized_keys
+EOF
+
+    /usr/sbin/sshd
+fi
 
 # Cookbook installs vllm/etc. via `pip install --user`, which pulls
 # nvidia-cuda-* wheels into /app/.local but does not set CUDA_HOME or
