@@ -21,6 +21,8 @@ class LLMConfig:
     MAX_RETRIES = 3
     RETRY_DELAY = 0.5
     STREAM_TIMEOUT = 300
+    OLLAMA_KEEP_ALIVE = "30m"
+    OLLAMA_NUM_CTX = 128000
 
 
 # Cache for LLM responses
@@ -350,6 +352,42 @@ def _provider_label(url: str) -> str:
     if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
         return "local endpoint"
     return host or "provider"
+
+
+def _is_ollama_chat_url(url: str) -> bool:
+    """Best-effort detection for Ollama-compatible chat endpoints."""
+    try:
+        p = urlparse(url or "")
+        host = (p.hostname or "").lower()
+        return (p.port == 11434) or ("ollama" in host)
+    except Exception:
+        return False
+
+
+def apply_ollama_payload_defaults(url: str, payload: Dict) -> Dict:
+    """Enforce stable Ollama generation args for OpenAI-compatible requests.
+
+    We keep required chat fields (model/messages/stream/tools), but force a
+    fixed keepalive/context window and drop dynamic generation knobs.
+    """
+    if not isinstance(payload, dict) or not _is_ollama_chat_url(url):
+        return payload
+
+    payload["keep_alive"] = LLMConfig.OLLAMA_KEEP_ALIVE
+    options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+    options["num_ctx"] = LLMConfig.OLLAMA_NUM_CTX
+    payload["options"] = options
+
+    for key in (
+        "temperature",
+        "top_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "max_tokens",
+        "max_completion_tokens",
+    ):
+        payload.pop(key, None)
+    return payload
 
 
 def _format_upstream_error(status: int, body: bytes | str, url: str) -> str:
@@ -846,6 +884,7 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
         if max_tokens and max_tokens > 0:
             tok_key = "max_completion_tokens" if _uses_max_completion_tokens(model) else "max_tokens"
             payload[tok_key] = max_tokens
+        payload = apply_ollama_payload_defaults(target_url, payload)
     try:
         note_model_activity(target_url, model)
         r = httpx.post(target_url, headers=h, json=payload, timeout=timeout)
@@ -968,6 +1007,7 @@ async def llm_call_async(
         if max_tokens and max_tokens > 0:
             tok_key = "max_completion_tokens" if _uses_max_completion_tokens(model) else "max_tokens"
             payload[tok_key] = max_tokens
+        payload = apply_ollama_payload_defaults(target_url, payload)
 
     if _is_host_dead(target_url):
         raise HTTPException(503, f"Upstream {_host_key(target_url)} marked unreachable (cooldown active)")
@@ -1076,6 +1116,7 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
             payload[tok_key] = max_tokens
         if tools:
             payload["tools"] = tools
+        payload = apply_ollama_payload_defaults(target_url, payload)
         h = _provider_headers(provider, headers)
 
     # Short connect timeout: a reachable peer answers SYN in <100ms even on

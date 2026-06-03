@@ -207,6 +207,10 @@ def load_integrations() -> List[Dict[str, Any]]:
 
 def save_integrations(integrations: List[Dict[str, Any]]) -> None:
     """Persist integrations list to disk with API keys encrypted at rest."""
+    if not isinstance(integrations, list):
+        raise ValueError("integrations must be a list")
+    if any(not isinstance(item, dict) for item in integrations):
+        raise ValueError("integrations list must contain objects")
     _ensure_data_dir()
     atomic_write_json(DATA_FILE, _encrypt_integration_secrets(integrations), indent=2)
     safe_chmod(DATA_FILE, 0o600)
@@ -222,8 +226,10 @@ def get_integration(integration_id: str) -> Optional[Dict[str, Any]]:
 
 def add_integration(data: Dict[str, Any]) -> Dict[str, Any]:
     """Add a new integration. If 'preset' is given, merge preset defaults first."""
-    integration: Dict[str, Any] = {}
+    if not isinstance(data, dict):
+        raise ValueError("Integration payload must be a JSON object")
 
+    integration: Dict[str, Any] = {}
     preset_key = data.get("preset")
     if preset_key and preset_key in INTEGRATION_PRESETS:
         integration.update(INTEGRATION_PRESETS[preset_key])
@@ -240,6 +246,15 @@ def add_integration(data: Dict[str, Any]) -> Dict[str, Any]:
     integration.setdefault("name", "")
     integration.setdefault("base_url", "")
 
+    # Normalize expected string fields so malformed/null payloads don't
+    # break agent-side lookups like name.lower().
+    for key in ("id", "name", "base_url", "api_key", "auth_type", "auth_header", "auth_param", "description"):
+        val = integration.get(key)
+        if val is None:
+            integration[key] = ""
+        elif not isinstance(val, str):
+            integration[key] = str(val)
+
     integrations = load_integrations()
     integrations.append(integration)
     save_integrations(integrations)
@@ -248,11 +263,17 @@ def add_integration(data: Dict[str, Any]) -> Dict[str, Any]:
 
 def update_integration(integration_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Update fields on an existing integration. Returns updated integration or None."""
+    if not isinstance(data, dict):
+        raise ValueError("Integration payload must be a JSON object")
+
     integrations = load_integrations()
     for item in integrations:
         if item.get("id") == integration_id:
             data.pop("id", None)  # prevent id change
             item.update(data)
+            for key in ("name", "base_url", "api_key", "auth_type", "auth_header", "auth_param", "description"):
+                if key in item and item[key] is None:
+                    item[key] = ""
             save_integrations(integrations)
             return item
     return None

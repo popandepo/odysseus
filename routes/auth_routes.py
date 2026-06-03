@@ -1,5 +1,7 @@
 """Authentication routes — login, logout, signup, status, user management."""
 
+import json
+import json
 from fastapi import APIRouter, Request, Response, HTTPException
 from pydantic import BaseModel
 from typing import Optional
@@ -452,8 +454,19 @@ def setup_auth_routes(auth_manager: AuthManager) -> APIRouter:
         user = _get_current_user(request)
         if not user or not auth_manager.is_admin(user):
             raise HTTPException(403, "Admin only")
-        body = await request.json()
-        item = add_integration(body)
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            raise HTTPException(400, "Request body must be valid JSON")
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Request body must be a JSON object")
+        try:
+            item = add_integration(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except RuntimeError as exc:
+            logger.error("Failed to create integration: %s", exc)
+            raise HTTPException(500, "Failed to persist integration")
         return {"ok": True, "integration": mask_integration_secret(item)}
 
     @router.put("/integrations/{integration_id}")
@@ -462,8 +475,19 @@ def setup_auth_routes(auth_manager: AuthManager) -> APIRouter:
         user = _get_current_user(request)
         if not user or not auth_manager.is_admin(user):
             raise HTTPException(403, "Admin only")
-        body = await request.json()
-        item = update_integration(integration_id, body)
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            raise HTTPException(400, "Request body must be valid JSON")
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Request body must be a JSON object")
+        try:
+            item = update_integration(integration_id, body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except RuntimeError as exc:
+            logger.error("Failed to update integration %s: %s", integration_id, exc)
+            raise HTTPException(500, "Failed to persist integration")
         if not item:
             raise HTTPException(404, "Integration not found")
         return {"ok": True, "integration": mask_integration_secret(item)}

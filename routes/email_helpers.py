@@ -13,6 +13,7 @@ and `email_pollers.py` (the background loops):
 """
 
 import os
+import base64
 import imaplib
 import smtplib
 import email as email_mod
@@ -22,6 +23,7 @@ import json
 import re
 import html
 import logging
+from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
 from email import encoders
@@ -29,6 +31,7 @@ import mimetypes
 from pathlib import Path
 
 from fastapi import Query, HTTPException, Request
+import httpx
 from pydantic import BaseModel
 from typing import Optional, List
 
@@ -48,26 +51,159 @@ def _smtp_security_mode(cfg: dict) -> str:
     return "ssl"
 
 
+def _build_xoauth2_blob(user: str, access_token: str) -> bytes:
+    payload = f"user={user}\x01auth=Bearer {access_token}\x01\x01"
+    return payload.encode("utf-8")
+
+
+def _smtp_auth_xoauth2(smtp, user: str, access_token: str) -> None:
+    blob = _build_xoauth2_blob(user, access_token)
+    # Python 3.11+ exposes SMTP.auth; fall back to raw AUTH command if needed.
+    try:
+        smtp.auth("XOAUTH2", lambda _challenge=None: blob)
+        return
+    except Exception:
+        pass
+    encoded = base64.b64encode(blob).decode("ascii")
+    code, msg = smtp.docmd("AUTH", "XOAUTH2 " + encoded)
+    if int(code) >= 400:
+        raise RuntimeError(f"SMTP XOAUTH2 failed ({code}): {msg!r}")
+
+
+def _outlook_oauth_endpoints(tenant: str) -> tuple[str, str]:
+    t = (tenant or "common").strip() or "common"
+    base = f"https://login.microsoftonline.com/{t}/oauth2/v2.0"
+    return f"{base}/authorize", f"{base}/token"
+
+
+def _refresh_outlook_access_token(cfg: dict, force: bool = False) -> str:
+    """Return a usable Outlook access token, refreshing with refresh_token when
+    needed. Updates persisted token fields for saved accounts."""
+    auth_method = (cfg.get("auth_method") or "password").strip().lower()
+    if auth_method != "oauth_outlook":
+        return ""
+
+    now = datetime.utcnow()
+    access_token = cfg.get("oauth_access_token") or ""
+    expires_at = cfg.get("oauth_access_expires_at")
+    if isinstance(expires_at, str):
+        try:
+            expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            expires_at = None
+    if access_token and not force:
+        if isinstance(expires_at, datetime) and expires_at > (now + timedelta(seconds=60)):
+            return access_token
+        if not expires_at:
+            return access_token
+
+    refresh_token = cfg.get("oauth_refresh_token") or ""
+    if not refresh_token:
+        raise RuntimeError("Outlook OAuth is enabled but no refresh token is stored")
+
+    client_id = (cfg.get("oauth_client_id") or os.environ.get("OUTLOOK_OAUTH_CLIENT_ID") or "").strip()
+    client_secret = (cfg.get("oauth_client_secret") or os.environ.get("OUTLOOK_OAUTH_CLIENT_SECRET") or "").strip()
+    tenant = (cfg.get("oauth_tenant") or os.environ.get("OUTLOOK_OAUTH_TENANT") or "common").strip() or "common"
+    scope = (cfg.get("oauth_scope") or "").strip() or "https://outlook.office.com/.default"
+    if not client_id:
+        raise RuntimeError("OUTLOOK_OAUTH_CLIENT_ID is not configured")
+
+    _authorize_url, token_url = _outlook_oauth_endpoints(tenant)
+    token_data = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "scope": scope,
+    }
+    if client_secret:
+        token_data["client_secret"] = client_secret
+
+    with httpx.Client(timeout=20) as client:
+        resp = client.post(token_url, data=token_data)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Outlook token refresh failed: {resp.text[:220]}")
+    payload = resp.json()
+
+    new_access = payload.get("access_token") or ""
+    new_refresh = payload.get("refresh_token") or refresh_token
+    expires_in = int(payload.get("expires_in") or 3600)
+    new_exp = now + timedelta(seconds=max(60, expires_in - 60))
+    new_scope = payload.get("scope") or scope
+    if not new_access:
+        raise RuntimeError("Outlook token response did not include access_token")
+
+    cfg["oauth_access_token"] = new_access
+    cfg["oauth_refresh_token"] = new_refresh
+    cfg["oauth_access_expires_at"] = new_exp
+    cfg["oauth_scope"] = new_scope
+
+    account_id = cfg.get("account_id")
+    if account_id:
+        try:
+            from core.database import SessionLocal as _SL, EmailAccount as _EA
+            from src.secret_storage import encrypt as _enc
+            db = _SL()
+            try:
+                row = db.get(_EA, account_id)
+                if row:
+                    row.oauth_access_token = _enc(new_access)
+                    row.oauth_refresh_token = _enc(new_refresh)
+                    row.oauth_access_expires_at = new_exp
+                    row.oauth_scope = new_scope
+                    if client_secret:
+                        row.oauth_client_secret = _enc(client_secret)
+                    db.commit()
+            finally:
+                db.close()
+        except Exception as e:
+            logger.warning(f"Could not persist refreshed Outlook token for account {account_id}: {e}")
+
+    return new_access
+
+
+def _imap_login(conn, cfg: dict) -> None:
+    auth_method = (cfg.get("auth_method") or "password").strip().lower()
+    if auth_method == "oauth_outlook":
+        user = cfg.get("imap_user") or cfg.get("from_address") or ""
+        if not user:
+            raise RuntimeError("IMAP username is required for OAuth login")
+        access_token = _refresh_outlook_access_token(cfg)
+        blob = _build_xoauth2_blob(user, access_token)
+        conn.authenticate("XOAUTH2", lambda _challenge=None: blob)
+        return
+    conn.login(cfg["imap_user"], cfg["imap_password"])
+
+
+def _smtp_authenticate(smtp, cfg: dict) -> None:
+    auth_method = (cfg.get("auth_method") or "password").strip().lower()
+    user = cfg.get("smtp_user") or cfg.get("imap_user") or cfg.get("from_address") or ""
+    if auth_method == "oauth_outlook":
+        if not user:
+            raise RuntimeError("SMTP username is required for OAuth login")
+        access_token = _refresh_outlook_access_token(cfg)
+        _smtp_auth_xoauth2(smtp, user, access_token)
+        return
+    password = cfg.get("smtp_password") or ""
+    if user and password:
+        smtp.login(user, password)
+
+
 def _send_smtp_message(cfg: dict, from_addr: str, recipients: list[str], message: str | bytes, timeout: int = 30) -> None:
     """Send through SMTP using the configured transport security mode."""
     host = cfg["smtp_host"]
     port = int(cfg.get("smtp_port") or 465)
-    user = cfg.get("smtp_user") or ""
-    password = cfg.get("smtp_password") or ""
     security = _smtp_security_mode(cfg)
 
     if security == "ssl":
         with smtplib.SMTP_SSL(host, port, timeout=timeout) as smtp:
-            if user and password:
-                smtp.login(user, password)
+            _smtp_authenticate(smtp, cfg)
             smtp.sendmail(from_addr, recipients, message)
         return
 
     with smtplib.SMTP(host, port, timeout=timeout) as smtp:
         if security == "starttls":
             smtp.starttls()
-        if user and password:
-            smtp.login(user, password)
+        _smtp_authenticate(smtp, cfg)
         smtp.sendmail(from_addr, recipients, message)
 
 
@@ -297,8 +433,7 @@ def _init_scheduled_db():
             send_at TEXT NOT NULL,
             created_at TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
-            error TEXT,
-            owner TEXT DEFAULT ''
+            error TEXT
         )
     """)
     # Email summary cache (keyed by Message-ID)
@@ -436,35 +571,6 @@ def _init_scheduled_db():
             conn.execute("ALTER TABLE scheduled_emails ADD COLUMN account_id TEXT")
         if "odysseus_kind" not in cols:
             conn.execute("ALTER TABLE scheduled_emails ADD COLUMN odysseus_kind TEXT")
-        if "owner" not in cols:
-            conn.execute("ALTER TABLE scheduled_emails ADD COLUMN owner TEXT DEFAULT ''")
-        conn.execute("CREATE INDEX IF NOT EXISTS ix_scheduled_emails_owner_status ON scheduled_emails(owner, status)")
-        # Backfill owner on legacy rows from the owning email account so the
-        # owner-scoped list/cancel routes surface pre-migration scheduled
-        # sends to the right user (the poller already resolves these by
-        # account at send time; this aligns the UI with that).
-        legacy_accounts = conn.execute(
-            "SELECT DISTINCT account_id FROM scheduled_emails "
-            "WHERE (owner IS NULL OR owner = '') AND account_id IS NOT NULL AND account_id != ''"
-        ).fetchall()
-        if legacy_accounts:
-            try:
-                from core.database import SessionLocal as _SL, EmailAccount as _EA
-                _db = _SL()
-                try:
-                    for (acct_id,) in legacy_accounts:
-                        row = _db.query(_EA.owner).filter(_EA.id == acct_id).first()
-                        acct_owner = (row[0] or "") if row else ""
-                        if acct_owner:
-                            conn.execute(
-                                "UPDATE scheduled_emails SET owner = ? "
-                                "WHERE account_id = ? AND (owner IS NULL OR owner = '')",
-                                (acct_owner, acct_id),
-                            )
-                finally:
-                    _db.close()
-            except Exception:
-                pass
     except Exception:
         pass
     # Lazy migration: add turns_json to email_boundaries for server-side
@@ -577,6 +683,15 @@ def _get_email_config(account_id: str | None = None, owner: str = "") -> dict:
                     "imap_password": _decrypt(row.imap_password or ""),
                     "imap_starttls": bool(row.imap_starttls),
                     "from_address": row.from_address or row.imap_user or "",
+                    "auth_method": (row.auth_method or "password").strip().lower(),
+                    "oauth_provider": row.oauth_provider or "",
+                    "oauth_tenant": row.oauth_tenant or "",
+                    "oauth_client_id": row.oauth_client_id or "",
+                    "oauth_client_secret": _decrypt(row.oauth_client_secret or ""),
+                    "oauth_scope": row.oauth_scope or "",
+                    "oauth_refresh_token": _decrypt(row.oauth_refresh_token or ""),
+                    "oauth_access_token": _decrypt(row.oauth_access_token or ""),
+                    "oauth_access_expires_at": row.oauth_access_expires_at,
                 }
                 if not (cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_password"]):
                     logger.warning(f"SMTP not configured for account {row.name!r}")
@@ -607,6 +722,15 @@ def _get_email_config(account_id: str | None = None, owner: str = "") -> dict:
         "imap_password": settings.get("imap_password", os.environ.get("IMAP_PASSWORD", "")),
         "imap_starttls": settings.get("imap_starttls", True),
         "from_address": settings.get("email_from", os.environ.get("EMAIL_FROM", "")),
+        "auth_method": "password",
+        "oauth_provider": "",
+        "oauth_tenant": "",
+        "oauth_client_id": "",
+        "oauth_client_secret": "",
+        "oauth_scope": "",
+        "oauth_refresh_token": "",
+        "oauth_access_token": "",
+        "oauth_access_expires_at": None,
     }
     if not (cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_password"]):
         logger.warning("SMTP not configured — add an Email Account in Settings or set env vars")
@@ -638,32 +762,7 @@ def _list_email_accounts() -> list[dict]:
 
 # ── IMAP helpers ──
 
-def _coerce_imap_timeout_seconds(raw: str | None) -> int:
-    try:
-        value = int(raw or "30")
-    except (TypeError, ValueError):
-        value = 30
-    return max(5, min(value, 300))
-
-
-_IMAP_TIMEOUT_SECONDS = _coerce_imap_timeout_seconds(os.environ.get("ODYSSEUS_IMAP_TIMEOUT_SECONDS"))
-
-
-def _open_imap_connection(host: str, port: int, *, starttls: bool, timeout: int = _IMAP_TIMEOUT_SECONDS):
-    """Open an IMAP connection using the configured security mode."""
-    port = int(port or 993)
-    if starttls:
-        conn = imaplib.IMAP4(host, port, timeout=timeout)
-        conn.starttls()
-    elif port == 993:
-        conn = imaplib.IMAP4_SSL(host, port, timeout=timeout)
-    else:
-        conn = imaplib.IMAP4(host, port, timeout=timeout)
-    try:
-        conn.sock.settimeout(timeout)
-    except Exception:
-        pass
-    return conn
+_IMAP_TIMEOUT_SECONDS = 15
 
 def _imap_connect(account_id: str | None = None, owner: str = ""):
     # SECURITY: passing `owner` scopes the fallback config lookup so a brand
@@ -683,7 +782,7 @@ def _imap_connect(account_id: str | None = None, owner: str = ""):
         starttls=bool(cfg.get("imap_starttls")),
         timeout=_IMAP_TIMEOUT_SECONDS,
     )
-    conn.login(cfg["imap_user"], cfg["imap_password"])
+    _imap_login(conn, cfg)
     return conn
 
 
@@ -845,27 +944,22 @@ def _detect_spam_folder(conn):
         return None
 
 
-def _imap_move(uid, dest, src="INBOX", account_id: str | None = None, owner: str = ""):
+def _imap_move(uid, dest, src="INBOX"):
     """Move a single IMAP UID from src folder to dest. Returns True on success."""
-    c = None
     try:
-        c = _imap_connect(account_id, owner=owner)
+        c = _imap_connect()
         c.select(_q(src))
         status, _ = c.copy(uid, _q(dest))
         if status != "OK":
+            c.logout()
             return False
         c.store(uid, "+FLAGS", "\\Deleted")
         c.expunge()
+        c.logout()
         return True
     except Exception as e:
         logger.warning(f"IMAP move {uid} → {dest} failed: {e}")
         return False
-    finally:
-        if c:
-            try:
-                c.logout()
-            except Exception:
-                pass
 
 
 def _extract_attachment_text(msg, max_chars: int = 6000) -> str:
@@ -1056,9 +1150,7 @@ def _fetch_sender_thread_context(sender_addr: str,
                                  exclude_folder: str = "INBOX",
                                  limit: int = 3,
                                  max_chars_per_email: int = 1500,
-                                 max_attachment_chars: int = 4000,
-                                 account_id: str | None = None,
-                                 owner: str = "") -> str:
+                                 max_attachment_chars: int = 4000) -> str:
     """Pull the last N emails from `sender_addr` (across common folders),
     extract their body snippets + attachment text, and return one formatted
     block ready to be glued into an LLM system prompt as "REFERENCED MATERIAL".
@@ -1080,7 +1172,7 @@ def _fetch_sender_thread_context(sender_addr: str,
         seen_uids.add((exclude_folder or "INBOX", str(exclude_uid)))
 
     try:
-        conn = _imap_connect(account_id, owner=owner)
+        conn = _imap_connect()
     except Exception as e:
         logger.warning(f"sender-thread-context: imap connect failed: {e}")
         return ""
@@ -1163,12 +1255,7 @@ def _fetch_sender_thread_context(sender_addr: str,
     return "\n\n=====\n\n".join(blocks)
 
 
-def _pre_retrieve_context(
-    body: str,
-    sender: str,
-    account_id: str | None = None,
-    owner: str = "",
-) -> tuple:
+def _pre_retrieve_context(body: str, sender: str) -> tuple:
     """Extract key terms from an incoming email and search past emails + contacts.
 
     Returns (context_snippets, terms_list). Best-effort; never raises.
@@ -1192,37 +1279,18 @@ def _pre_retrieve_context(
         # ── Known-sender check: only retrieve context for senders we already
         # have a relationship with. New / cold senders get an empty context.
         sender_addr = email.utils.parseaddr(sender or "")[1].lower()
-        # The CardDAV address book is global admin data backed by a single
-        # Radicale instance, so only fold it into reply context for an admin /
-        # single-user owner. Non-admin owners still get their own (owner-scoped)
-        # IMAP history below, just not the shared contacts.
-        try:
-            from src.tool_security import owner_is_admin_or_single_user
-            contacts_allowed = owner_is_admin_or_single_user(owner or None)
-        except Exception:
-            contacts_allowed = not bool(owner)
         is_known = False
-        if contacts_allowed:
-            try:
-                from routes.contacts_routes import _fetch_contacts
-                for c in _fetch_contacts() or []:
-                    # Contacts are normalized to plural `emails` lists, but
-                    # keep the legacy singular key fallback for older data.
-                    contact_emails = []
-                    raw_emails = c.get("emails")
-                    if isinstance(raw_emails, list):
-                        contact_emails.extend(str(e or "") for e in raw_emails)
-                    legacy_email = c.get("email")
-                    if legacy_email:
-                        contact_emails.append(str(legacy_email))
-                    if any((addr or "").strip().lower() == sender_addr for addr in contact_emails):
-                        is_known = True
-                        break
-            except Exception:
-                pass
+        try:
+            from routes.contacts_routes import _fetch_contacts
+            for c in _fetch_contacts() or []:
+                if (c.get("email") or "").lower() == sender_addr:
+                    is_known = True
+                    break
+        except Exception:
+            pass
         if not is_known and sender_addr:
             try:
-                with _imap(account_id, owner=owner) as _ck:
+                with _imap() as _ck:
                     _ck.select("INBOX", readonly=True)
                     st_known, dk = _ck.search(None, f'(FROM "{sender_addr}")')
                     if st_known == "OK" and dk and dk[0]:
@@ -1260,7 +1328,7 @@ def _pre_retrieve_context(
             return context_snippets, terms_list
 
         try:
-            ctx_conn = _imap_connect(account_id, owner=owner)
+            ctx_conn = _imap_connect()
             for folder in ["INBOX", "Sent", "Archive", "Drafts"]:
                 try:
                     st_sel, _sd = ctx_conn.select(_q(folder), readonly=True)
@@ -1304,18 +1372,18 @@ def _pre_retrieve_context(
 
         try:
             from routes.contacts_routes import _fetch_contacts
-            all_contacts = _fetch_contacts() if contacts_allowed else []
+            all_contacts = _fetch_contacts()
             for term in terms_list:
                 t_lower = term.lower()
                 matches = [c for c in all_contacts
                            if t_lower in (c.get("name") or "").lower()
-                           or any(t_lower in (e or "").lower() for e in (c.get("emails") or []))]
+                           or t_lower in (c.get("email") or "").lower()]
                 for c in matches[:2]:
                     parts = [f"Name: {c.get('name','')}"]
-                    if c.get("emails"):
-                        parts.append(f"Email: {', '.join(c['emails'])}")
-                    if c.get("phones"):
-                        parts.append(f"Phone: {', '.join(c['phones'])}")
+                    if c.get("email"):
+                        parts.append(f"Email: {c['email']}")
+                    if c.get("phone"):
+                        parts.append(f"Phone: {c['phone']}")
                     context_snippets.append(f"[Contact match for \"{term}\"] " + ", ".join(parts))
         except Exception:
             pass

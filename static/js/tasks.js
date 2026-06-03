@@ -119,10 +119,16 @@ async function _runNow(id, force = false) {
     // 404 task missing, etc. Previously every error rendered as the same
     // generic "Failed to trigger task", which hid the cause.
     let msg = `Failed to trigger task (${res.status})`;
+    const resText = res.clone();
     try {
       const data = await res.json();
       if (data && data.detail) msg = data.detail;
-    } catch (_) {}
+    } catch (_) {
+      try {
+        const text = await resText.text();
+        if (text && text.trim()) msg = text.trim();
+      } catch (_) {}
+    }
     if (res.status === 409) msg = 'Task is already running';
     throw new Error(msg);
   }

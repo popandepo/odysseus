@@ -1801,12 +1801,28 @@ async def do_api_call(content: str) -> Dict:
             except json.JSONDecodeError:
                 pass
 
+    if not isinstance(args, dict):
+        return {"error": "api_call arguments must be a JSON object", "exit_code": 1}
+
     integration_name = args.get("integration", "")
+    if not isinstance(integration_name, str):
+        integration_name = str(integration_name or "")
+
     integrations = load_integrations()
-    intg = next((i for i in integrations if i["id"] == integration_name
-                 or i["name"].lower() == integration_name.lower()), None)
+    intg = next((
+        i for i in integrations
+        if isinstance(i, dict)
+        and (
+            str(i.get("id", "")) == integration_name
+            or str(i.get("name", "")).lower() == integration_name.lower()
+        )
+    ), None)
     if not intg:
-        available = ", ".join(i["name"] for i in integrations if i.get("enabled", True))
+        available = ", ".join(
+            str(i.get("name", ""))
+            for i in integrations
+            if isinstance(i, dict) and i.get("enabled", True) and i.get("name")
+        )
         return {"error": f"No integration matching '{integration_name}'. Available: {available or 'none configured'}", "exit_code": 1}
 
     return await execute_api_call(
